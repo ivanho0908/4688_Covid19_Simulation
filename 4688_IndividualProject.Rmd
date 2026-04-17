@@ -1,0 +1,405 @@
+---
+title: "4688_IndividualProject"
+author: "Ho Siu Wang"
+date: "2026-04-17"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+#install.packages("dplyr")
+library(dplyr)
+library(zoo)
+```
+
+
+```{r}
+data <- read.csv("./covid.csv")
+data
+```
+
+# Data Preprocesswing
+```{r}
+names(data) <- tolower(names(data))
+data
+
+#Keep Only Relevant Variables
+data <- data[, c(
+  "sex", "age", "patient_type", "date_died",
+  "pneumonia", "diabetes", "copd", "asthma",
+  "inmsupr", "hipertension", "cardiovascular",
+  "renal_chronic", "other_disease", "obesity",
+  "tobacco", "clasiffication_final", "icu"
+)]
+
+#Filter Positive Patients
+data <- data[data$clasiffication_final <= 3, ]
+
+#Convert Outcome Variable - Death
+data$died <- ifelse(data$date_died == "9999-99-99", 0, 1)
+
+#Handle Missing and Unknown Values
+data[data %in% c(97, 98, 99)] <- NA
+
+#Convert Binary Variables
+binary_vars <- c(
+  "pneumonia","diabetes","copd","asthma","inmsupr",
+  "hipertension","cardiovascular","renal_chronic",
+  "other_disease","obesity","tobacco","icu"
+)
+
+for (col in binary_vars) {
+  data[[col]] <- ifelse(data[[col]] == 1, 1,
+                        ifelse(data[[col]] == 2, 0, NA))
+}
+
+# Clean and Standardize Sex, Patient Type
+data$sex <- ifelse(data$sex == 1, "Female",
+                   ifelse(data$sex == 2, "Male", NA))
+
+data$patient_type <- ifelse(data$patient_type == 1, "Outpatient",
+                            ifelse(data$patient_type == 2, "Hospitalized", NA))
+
+#Age Group
+data$age_group <- cut(data$age,
+                     breaks = c(0,18,40,60,80,100),
+                     labels = c("0-18","19-40","41-60","61-80","80+"))
+
+data
+```
+
+# EDA
+```{r}
+# Sanity Checks
+summary(data)
+colSums(is.na(data))
+```
+
+
+```{r}
+age_dist <- hist(data$age, main="Age Distribution of COVID-19 Patients", xlab="Age",xlim = c(min(data$age),max(data$age)))
+age_dist
+```
+
+```{r}
+#Mortality rate
+mean(data$died)
+
+#Comorbidities impact
+table(data$diabetes, data$died)
+```
+
+```{r}
+tapply(data$age, data$died, mean, na.rm = TRUE)
+
+boxplot(age ~ died, data = data,
+        main = "Age vs Mortality",
+        xlab = "Died (0=No, 1=Yes)",
+        ylab = "Age")
+```
+
+```{r}
+table(data$patient_type, data$died)
+```
+```{r}
+table(data$icu, data$died)
+```
+
+```{r}
+vars <- c("hipertension", "obesity", "cardiovascular","diabetes","pneumonia","sex","age_group")
+
+for (v in vars) {
+  print(v)
+  print(prop.table(table(data[[v]], data$died), 1))
+}
+```
+
+
+# Parameter Estimation
+```{r}
+#Load Time-Series Data
+url <- "./owid-covid-data.csv"
+ts_data <- read.csv(url)
+
+real  <- ts_data %>%
+  filter(location == "Mexico") %>%
+  select(date, total_cases, new_cases) %>%
+  mutate(date = as.Date(date))
+
+real$new_cases <- na.fill(real$new_cases, fill = 0)
+```
+
+
+```{r}
+#Estimate Growth Rate Using log-linear model
+
+# Early exponential phase
+early <- real %>%
+  filter(date >= as.Date("2020-03-01") &
+         date <= as.Date("2020-04-01"))
+
+early <- early[early$total_cases > 0, ]
+model <- lm(log(total_cases) ~ as.numeric(date), data = early)
+r <- coef(model)[2]
+r
+
+# From literature, COVID recovery ≈ 10–14 days
+gamma <- 1 / 14
+
+#Estimate Incubation Rate ≈ 5 days
+alpha <- 1 / 5
+
+#Estimate Infection Rate: β≈r+γ
+beta <- r + gamma
+beta
+
+#Compute R_0 = β/γ
+R0 <- beta / gamma
+R0
+```
+
+#Modelling - Stochastic SEIR
+```{r}
+# Error function (balanced across time)
+compute_error <- function(sim, real) {
+  valid <- !is.na(real)
+  sum((sim[valid] - real[valid])^2 / (real[valid] + 1))
+}
+
+# Global settings
+N <- 5e6
+days <- 160
+
+# SEIR simulation function
+run_seir <- function(beta_val) {
+  
+  # stronger initial conditions
+  S <- N - 300
+  E <- 200
+  I <- 100
+  R <- 0
+  time_scale <- 1.2
+  new_inf <- numeric(days)
+  
+  for (t in 2:days) {
+    
+    t_adj <- floor(t / time_scale)
+    t_adj <- max(1, min(t_adj, days))   
+    # improved time-varying beta
+    if (t_adj < 40) {
+      beta_t <- beta_val
+    } else if (t_adj < 80) {
+      beta_t <- beta_val * 0.7
+    } else if (t_adj < 120) {
+      beta_t <- beta_val * 0.55
+    } else {
+      beta_t <- beta_val * 0.4
+    }
+    
+    p_infect <- beta_t * I / N
+    
+    new_exposed <- rbinom(1, S, p_infect)
+    new_infectious <- rbinom(1, E, alpha)
+    new_recovered <- rbinom(1, I, gamma)
+    
+    new_inf[t] <- new_infectious
+    
+    S <- S - new_exposed
+    E <- E + new_exposed - new_infectious
+    I <- I + new_infectious - new_recovered
+    R <- R + new_recovered
+  }
+  
+  # smooth (no NA issues)
+  sim_smooth <- zoo::rollmean(new_inf, 7,
+                             fill = 0, align = "right")
+  
+  return(sim_smooth)
+}
+```
+
+```{r}
+# Multiple Simulations & Confidence Interval
+runs <- 50
+peak_I <- numeric(runs)
+
+for (r in 1:runs) {
+  
+  S <- N - 300
+  E <- 200
+  I <- 100
+  R <- 0
+  
+  I_temp <- numeric(days)
+  
+  for (t in 2:days) {
+    
+    if (t < 40) {
+      beta_t <- beta
+    } else if (t < 80) {
+      beta_t <- beta * 0.6
+    } else if (t < 120) {
+      beta_t <- beta * 0.4
+    } else {
+      beta_t <- beta * 0.25
+    }
+    
+    new_exposed <- rbinom(1, S, beta_t * I / N)
+    new_infectious <- rbinom(1, E, alpha)
+    new_recovered <- rbinom(1, I, gamma)
+    
+    S <- S - new_exposed
+    E <- E + new_exposed - new_infectious
+    I <- I + new_infectious - new_recovered
+    R <- R + new_recovered
+    
+    I_temp[t] <- I
+  }
+  
+  peak_I[r] <- max(I_temp)
+}
+
+mean_peak <- mean(peak_I)
+sd_peak <- sd(peak_I)
+
+ci_lower <- mean_peak - 1.96 * sd_peak / sqrt(runs)
+ci_upper <- mean_peak + 1.96 * sd_peak / sqrt(runs)
+
+mean_peak; sd_peak; ci_lower; ci_upper
+```
+
+```{r}
+plot(1:days, rep(0, days), type="n",
+     ylim=c(0,1),
+     xlab="Days", ylab="Normalized Infections",
+     main="Stochastic SEIR: Multiple Simulation Paths")
+
+for (r in 1:20) {
+  sim <- run_seir(best_beta)
+  sim <- sim / max(sim, na.rm=TRUE)
+  lines(sim, col=rgb(1,0,0,0.2))
+}
+```
+
+
+#Comparison with Real Data (Mexico)
+```{r}
+# Smooth real data
+real$new_cases_smooth <- rollmean(real$new_cases, 7,
+                                 fill = NA, align = "right")
+
+real_subset <- real %>%
+  filter(date >= as.Date("2020-03-01")) %>%
+  slice(1:160)
+
+real_subset <- real_subset[!is.na(real_subset$new_cases_smooth), ]
+
+# Grid search for best beta
+beta_grid <- seq(0.1, 1.5, length.out = 20)
+errors <- numeric(length(beta_grid))
+
+for (i in seq_along(beta_grid)) {
+  
+  # average multiple stochastic runs
+  sim_runs <- replicate(5, run_seir(beta_grid[i]))
+  sim <- rowMeans(sim_runs, na.rm = TRUE)
+  
+  sim[is.na(sim)] <- 0
+  
+  sim <- sim[1:length(real_subset$new_cases_smooth)]
+  
+  errors[i] <- compute_error(sim, real_subset$new_cases_smooth)
+}
+
+best_beta <- beta_grid[which.min(errors)]
+best_beta
+
+# Best simulation (more runs for stability)
+best_sim_runs <- replicate(10, run_seir(best_beta))
+best_sim <- rowMeans(best_sim_runs, na.rm = TRUE)
+best_sim[is.na(best_sim)] <- 0
+
+best_sim <- best_sim[1:length(real_subset$new_cases_smooth)]
+
+# Normalize
+real_norm <- real_subset$new_cases_smooth /
+             max(real_subset$new_cases_smooth)
+
+sim_norm <- best_sim / max(best_sim, na.rm = TRUE)
+```
+
+```{r}
+plot(real_norm, type = "l",
+     col = "black", lwd = 3,
+     ylab = "Normalized Cases",
+     xlab = "Days",
+     main = "Best-Fit SEIR vs Real Data (Mexico)")
+
+lines(sim_norm, col = "red", lwd = 3)
+
+grid()
+
+legend("topleft",
+       legend = c("Real Data", "SEIR Model"),
+       col = c("black", "red"),
+       lty = 1, lwd = 3)
+
+plot(beta_grid, errors, type = "b",
+     col = "blue", lwd = 2,
+     xlab = expression(beta),
+     ylab = "Error (SSE)",
+     main = "Model Calibration: Error vs Beta")
+
+abline(v = best_beta, col = "red", lwd = 2, lty = 2)
+
+legend("topright",
+       legend = c("Error", "Best Beta"),
+       col = c("blue", "red"),
+       lty = c(1,2), lwd = 2)
+```
+
+```{r}
+# Daily New Infections
+real_daily <- real_subset$new_cases_smooth /
+              max(real_subset$new_cases_smooth)
+
+sim_daily <- best_sim / max(best_sim)
+
+plot(real_daily, type="l", col="black", lwd=2,
+     ylab="Normalized Daily Cases",
+     xlab="Days",
+     main="Daily Infection Comparison")
+
+lines(sim_daily, col="red", lwd=2)
+
+legend("topleft",
+       legend=c("Real", "Simulated"),
+       col=c("black","red"),
+       lty=1, lwd=2)
+```
+
+
+```{r}
+#Cumulative Comparison
+real_cum <- cumsum(real_subset$new_cases_smooth)
+real_cum <- real_cum / max(real_cum)
+
+sim_cum <- cumsum(best_sim)
+sim_cum <- sim_cum / max(sim_cum)
+
+plot(real_cum, type="l", col="black", lwd=2,
+     ylab="Cumulative Cases (Normalized)",
+     xlab="Days",
+     main="Cumulative Comparison")
+
+lines(sim_cum, col="red", lwd=2)
+
+legend("topleft",
+       legend=c("Real","Simulated"),
+       col=c("black","red"),
+       lty=1, lwd=2)
+```
+
